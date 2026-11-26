@@ -117,7 +117,7 @@ class TicketActionView(discord.ui.View):
 
         else:
             # --- RE-OPEN TICKET ---
-            new_status = "open"
+            new_status = "in-progress"
             db.tickets.update_one({"ticket_id": self.thread_id}, {"$set": {"status": new_status}})
             await notify_ticket_status(self.thread_id, new_status)
 
