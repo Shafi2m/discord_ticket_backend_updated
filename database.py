@@ -10,5 +10,11 @@ db = client["dcbot"]
 tickets = db["tickets"]
 tickets.create_index("ticket_id", unique=True)
 messages = db["messages"]
-messages.create_index("message_id", unique=True)
-messages.create_index("thread_id")
+
+messages.create_index(
+    "ticket_id",
+    unique=True,
+    partialFilterExpression={
+        "ticket_id": {"$exists": True}
+    }
+)
