@@ -24,6 +24,7 @@ from database import (
     find_ticket,
     get_ticket_messages,
     insert_ticket,
+    list_tickets,
     save_ticket_message,
     set_ticket_status,
     tickets,
@@ -54,6 +55,55 @@ def parse_ticket_id(raw_ticket_id: str) -> int:
         return int(raw_ticket_id)
     except (TypeError, ValueError):
         raise HTTPException(status_code=400, detail="Invalid ticket ID")
+
+@tickets_router.get("/")
+async def get_all_tickets():
+    """Return all support tickets for the staff dashboard."""
+
+    records = await list_tickets()
+
+    result = []
+
+    for ticket in records:
+        raw_id = ticket.get("ticket_id", ticket.get("thread_id"))
+
+        if raw_id is None:
+            continue
+
+        created_at = ticket.get("created_at")
+        updated_at = ticket.get("updated_at")
+
+        result.append({
+            "ticket_id": str(raw_id),
+            "thread_id": str(raw_id),
+            "ticket_number": str(
+                ticket.get("ticket_number") or raw_id
+            ),
+            "email": str(ticket.get("email") or ""),
+            "category": str(ticket.get("category") or "Other"),
+            "description": str(ticket.get("description") or ""),
+            "status": str(ticket.get("status") or "open").lower(),
+            "severity": str(ticket.get("severity") or "medium").lower(),
+            "created_at": (
+                created_at.isoformat()
+                if hasattr(created_at, "isoformat")
+                else str(created_at) if created_at else None
+            ),
+            "updated_at": (
+                updated_at.isoformat()
+                if hasattr(updated_at, "isoformat")
+                else str(updated_at) if updated_at else None
+            ),
+        })
+
+    # Most recently created tickets appear first.
+    result.sort(
+        key=lambda item: item["created_at"] or "",
+        reverse=True
+    )
+
+    return {"tickets": result}
+
 
 
 
@@ -380,6 +430,136 @@ async def close_ticket(thread_id: str):
     await set_ticket_status(ticket_id, "closed")
     await notify_ticket_status(ticket_id, "closed")
     return {"ok": True, "thread_id": str(ticket_id), "status": "closed"}
+@tickets_router.post("/{thread_id}/reopen")
+async def reopen_ticket(thread_id: str):
+
+    ticket_id = parse_ticket_id(thread_id)
+
+    ticket = await find_ticket(ticket_id)
+
+    if not ticket:
+        raise HTTPException(
+            status_code=404,
+            detail="Ticket not found"
+        )
+
+    if not bot.is_ready():
+        raise HTTPException(
+            status_code=503,
+            detail="Discord bot is not ready"
+        )
+
+    thread = bot.get_channel(ticket_id)
+
+    if thread is None:
+        try:
+            thread = await bot.fetch_channel(ticket_id)
+        except discord.NotFound:
+            raise HTTPException(
+                status_code=404,
+                detail="Discord thread not found"
+            )
+        except discord.Forbidden:
+            raise HTTPException(
+                status_code=403,
+                detail="Bot cannot access this thread"
+            )
+
+    if not isinstance(thread, discord.Thread):
+        raise HTTPException(
+            status_code=400,
+            detail="Ticket ID is not a Discord thread"
+        )
+
+    try:
+        # Restore the conversation thread.
+        await thread.edit(
+            archived=False,
+            locked=False
+        )
+
+        await thread.join()
+
+        await set_ticket_status(ticket_id, "open")
+
+        severity = ticket.get("severity", "medium")
+
+        # Rebuild the ticket panel with its updated status.
+        embed = build_ticket_embed(
+            ticket_id=ticket_id,
+            email=ticket.get("email", ""),
+            category=ticket.get("category", "Other"),
+            description=ticket.get("description", ""),
+            status="open",
+            severity=severity,
+            guild=thread.guild,
+            created_at=ticket.get("created_at")
+        )
+
+        view = TicketActionView(
+            ticket_id,
+            "open",
+            guild_id=thread.guild.id,
+            severity=severity,
+            timeout=None
+        )
+
+        # Update the original ticket panel.
+        if thread.parent_id:
+            parent = bot.get_channel(thread.parent_id)
+
+            if parent is None:
+                parent = await bot.fetch_channel(thread.parent_id)
+
+            if isinstance(parent, discord.TextChannel):
+                starter_id = int(
+                    ticket.get("starter_message_id") or ticket_id
+                )
+
+                starter = await parent.fetch_message(starter_id)
+
+                await starter.edit(
+                    embed=embed,
+                    view=view
+                )
+
+        # Update the panel inside the conversation.
+        panel_id = ticket.get("thread_message_id")
+
+        if panel_id:
+            panel = await thread.fetch_message(int(panel_id))
+
+            await panel.edit(
+                embed=embed,
+                view=view
+            )
+
+        await notify_ticket_status(ticket_id, "open")
+
+        await thread.send(
+            "🔓 **This ticket has been re-opened by support.**",
+            allowed_mentions=discord.AllowedMentions.none()
+        )
+
+        return {
+            "ok": True,
+            "ticket_id": str(ticket_id),
+            "status": "open"
+        }
+
+    except discord.Forbidden:
+        raise HTTPException(
+            status_code=403,
+            detail="Bot does not have permission to reopen this ticket"
+        )
+
+    except discord.HTTPException as exc:
+        print(f"Ticket reopening error: {exc}")
+
+        raise HTTPException(
+            status_code=502,
+            detail="Discord could not reopen the ticket"
+        )
 
 
 
