@@ -13,8 +13,10 @@ from io import BytesIO
 
 from bot import (
     TicketActionView,
+    build_ticket_embed,
     bot,
     notify_ticket_message,
+    notify_ticket_severity,
     notify_ticket_status,
 )
 from config import FRONTEND_ORIGINS, TICKETS_CHANNEL_ID
@@ -171,62 +173,70 @@ async def send_ticket(
         )
 
     try:
-        # Create the ticket embed.
-        embed = discord.Embed(
-            title="New Support Ticket",
-            description=description,
-            color=discord.Color.blue(),
-            timestamp=discord.utils.utcnow(),
+        # Post a temporary panel first; Discord uses this message to create the thread.
+        starter_message = await channel.send(
+            embed=build_ticket_embed(
+                ticket_id=None,
+                email=email,
+                category=category,
+                description=description,
+                status="open",
+                guild=channel.guild,
+            )
         )
 
-        embed.add_field(
-            name="Email",
-            value=email[:1024],
-            inline=False
-        )
-
-        embed.add_field(
-            name="Category",
-            value=category[:1024],
-            inline=True
-        )
-
-        embed.add_field(
-            name="Status",
-            value="Open",
-            inline=True
-        )
-
-        embed.set_footer(text="Support Ticket System")
-
-        # Create the original Discord ticket message.
-        starter_message = await channel.send(embed=embed)
-
-        # Create the ticket thread.
+        # Create the ticket conversation thread from the panel.
         thread = await starter_message.create_thread(
-            name=f"Ticket - {category}"[:100],
+            name=f"🎫 {category}"[:100],
             auto_archive_duration=10080,
         )
 
+        # Explicitly subscribe the bot to the new thread and ensure it is active.
+        # This lets the bot post its panel and receive staff replies immediately.
+        try:
+            await thread.join()
+            if thread.archived or thread.locked:
+                await thread.edit(archived=False, locked=False)
+            print(f"Bot joined and activated ticket thread #{thread.id}")
+        except discord.Forbidden:
+            # Thread creation normally subscribes its creator automatically;
+            # log the permission issue but continue ticket setup.
+            print(f"Could not explicitly join thread #{thread.id}; continuing.")
+        except discord.HTTPException as exc:
+            print(f"Could not activate thread #{thread.id}: {exc}")
+
         ticket_number = str(thread.id)
+        guild_id = thread.guild.id
 
-        embed.title = f"Ticket #{ticket_number}"
-
-        embed.add_field(
-            name="Ticket Number",
-            value=f"#{ticket_number}",
-            inline=True
+        # Build the final panel now that the ticket reference is known.
+        embed = build_ticket_embed(
+            ticket_id=thread.id,
+            email=email,
+            category=category,
+            description=description,
+            status="open",
+            severity="medium",
+            guild=thread.guild,
         )
 
-        # Add the ticket controls.
         await starter_message.edit(
             embed=embed,
-            view=TicketActionView(thread.id, timeout=None)
+            view=TicketActionView(
+                thread.id,
+                "open",
+                guild_id=guild_id,
+                timeout=None,
+            ),
         )
 
         thread_message = await thread.send(
             embed=embed,
-            view=TicketActionView(thread.id, timeout=None)
+            view=TicketActionView(
+                thread.id,
+                "open",
+                guild_id=guild_id,
+                timeout=None,
+            ),
         )
 
         # Save the ticket in MongoDB.
@@ -237,9 +247,11 @@ async def send_ticket(
             "description": description,
             "category": category,
             "status": "open",
+            "severity": "medium",
             "created_at": datetime.now(timezone.utc),
             "starter_message_id": starter_message.id,
             "thread_message_id": thread_message.id,
+            "guild_id": guild_id,
         }
 
         await insert_ticket(ticket_record)

@@ -91,6 +91,15 @@ async def set_ticket_status(ticket_id: int, status: str) -> bool:
     return result.matched_count > 0
 
 
+async def set_ticket_severity(ticket_id: int, severity: str) -> bool:
+    result = await asyncio.to_thread(
+        tickets.update_one,
+        {"ticket_id": ticket_id},
+        {"$set": {"severity": severity, "updated_at": utc_now()}},
+    )
+    return result.matched_count > 0
+
+
 async def save_ticket_message(
     ticket_id: int,
     message_record: dict[str, Any],

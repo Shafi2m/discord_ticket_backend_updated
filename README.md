@@ -81,3 +81,19 @@ The new layout stores one document per ticket in `dcbot.messages`, with a `messa
 ## Important deployment note
 
 This is a local-development integration. The WebSocket URL currently identifies a ticket by its Discord thread ID and does not authenticate the customer. Before making the site public, add a secure per-ticket access token or customer login and validate it before accepting the WebSocket. Run one Uvicorn worker while using the in-memory WebSocket connection manager; multiple workers need shared pub/sub (for example Redis).
+
+
+## Discord ticket panel UI refresh
+
+The ticket panels now have a branded Support Desk embed, clear customer/category/status/reference fields, status colours, emoji-labelled status choices, an Open Conversation link, and a Close/Re-open button. Status changes refresh both the parent-channel panel and the panel inside the ticket thread. Existing status actions and persistent controls are retained.
+
+The original `.env` was intentionally not included in the package. Keep your existing local `.env` file and do not upload or commit it.
+
+
+## Severity dropdown and automatic thread join
+
+- The Discord dropdown now sets severity (Low, Medium, High, Critical).
+- Ticket status remains separate and is controlled by the Close/Re-open button.
+- New tickets start at Medium severity. Existing tickets without a severity value display as Medium until changed.
+- Severity is saved in MongoDB and broadcast to connected WebSocket clients as a `severity_change` event.
+- When a thread is created, the bot explicitly joins it and ensures it is not archived or locked before posting the thread panel. This lets the bot participate and receive replies. Discord does not let a bot force the Discord desktop/mobile client window to open for every staff member; the Open Conversation link provides a direct shortcut.
