@@ -653,10 +653,202 @@ async def ticket_websocket(websocket: WebSocket, thread_id: str):
                 })
                 continue
 
-            print("Received website message:", text[:100])
+print("Received website message:", text[:100])
 
-            # Keep the existing message handling and Discord upload
-            # code from your current endpoint here.
+# Check the ticket is still open.
+latest_ticket = await find_ticket(ticket_id)
+
+if not latest_ticket:
+    await peer.send_json({
+        "type": "error",
+        "detail": "Ticket not found"
+    })
+    continue
+
+if latest_ticket.get("status") in ("closed", "resolved"):
+    await peer.send_json({
+        "type": "error",
+        "detail": "This ticket is closed"
+    })
+    continue
+
+if not bot.is_ready():
+    await peer.send_json({
+        "type": "error",
+        "detail": "Discord bot is not ready"
+    })
+    continue
+
+# Find the Discord thread.
+thread = bot.get_channel(ticket_id)
+
+if thread is None:
+    try:
+        thread = await bot.fetch_channel(ticket_id)
+    except discord.NotFound:
+        await peer.send_json({
+            "type": "error",
+            "detail": "Discord thread not found"
+        })
+        continue
+    except discord.Forbidden:
+        await peer.send_json({
+            "type": "error",
+            "detail": "Bot cannot access this thread"
+        })
+        continue
+
+if not isinstance(thread, discord.Thread):
+    await peer.send_json({
+        "type": "error",
+        "detail": "Invalid Discord ticket thread"
+    })
+    continue
+
+if thread.locked:
+    await peer.send_json({
+        "type": "error",
+        "detail": "This ticket is locked"
+    })
+    continue
+
+try:
+    if thread.archived:
+        await thread.edit(archived=False)
+
+    attachment = data.get("attachment")
+    discord_file = None
+
+    # Process an optional attachment.
+    if attachment:
+        filename = str(attachment.get("filename", "file"))
+        filename = filename.replace("\\", "/").split("/")[-1]
+
+        file_data = attachment.get("data", "")
+
+        file_bytes = base64.b64decode(
+            file_data,
+            validate=True
+        )
+
+        if not file_bytes or len(file_bytes) > 5 * 1024 * 1024:
+            await peer.send_json({
+                "type": "error",
+                "detail": "Attachment must be between 1 byte and 5 MB"
+            })
+            continue
+
+        allowed_extensions = {
+            ".png", ".jpg", ".jpeg", ".gif", ".webp",
+            ".pdf", ".txt", ".csv", ".docx", ".xlsx", ".pptx"
+        }
+
+        extension = (
+            "." + filename.rsplit(".", 1)[-1].lower()
+            if "." in filename else ""
+        )
+
+        if extension not in allowed_extensions:
+            await peer.send_json({
+                "type": "error",
+                "detail": "Unsupported attachment type"
+            })
+            continue
+
+        discord_file = discord.File(
+            BytesIO(file_bytes),
+            filename=filename
+        )
+
+    # Prepare the Discord message.
+    if text:
+        content = f"**Customer:** {text}"
+    else:
+        content = f"**Customer sent an attachment: {filename}**"
+
+    send_options = {
+        "content": content,
+        "allowed_mentions": discord.AllowedMentions.none()
+    }
+
+    if discord_file:
+        send_options["file"] = discord_file
+
+    try:
+        discord_message = await thread.send(**send_options)
+    finally:
+        if discord_file:
+            discord_file.close()
+
+    # Get uploaded attachment URLs.
+    saved_attachments = [
+        {
+            "filename": item.filename,
+            "url": item.url,
+            "content_type": item.content_type,
+            "size": item.size
+        }
+        for item in discord_message.attachments
+    ]
+
+    # Prepare the MongoDB message.
+    message_record = {
+        "client_id": data.get("client_id"),
+        "message": text or f"Sent an attachment: {filename}",
+        "author": "Customer",
+        "author_id": "website",
+        "sender": "customer",
+        "timestamp_utc": discord_message.created_at.isoformat(),
+        "message_id": str(discord_message.id),
+        "attachments": saved_attachments
+    }
+
+    # Save the message.
+    await save_ticket_message(
+        ticket_id,
+        message_record
+    )
+
+    # Send it to everyone viewing this ticket.
+    await notify_ticket_message(
+        ticket_id,
+        message_record
+    )
+
+    print(
+        f"SUCCESS: Website message sent to Discord ticket #{ticket_id}"
+    )
+
+except discord.Forbidden:
+    await peer.send_json({
+        "type": "error",
+        "detail": "Bot does not have permission to send messages or upload files"
+    })
+
+except discord.HTTPException as exc:
+    print("DISCORD ERROR:", repr(exc))
+
+    await peer.send_json({
+        "type": "error",
+        "detail": "Discord failed to send the message"
+    })
+
+except (ValueError, binascii.Error) as exc:
+    print("ATTACHMENT ERROR:", repr(exc))
+
+    await peer.send_json({
+        "type": "error",
+        "detail": "Invalid attachment data"
+    })
+
+except Exception as exc:
+    print("MESSAGE ERROR:", type(exc).__name__, repr(exc))
+
+    await peer.send_json({
+        "type": "error",
+        "detail": "Could not send or save the message"
+    })
+
 
     except WebSocketDisconnect:
         print("Website disconnected:", thread_id)
