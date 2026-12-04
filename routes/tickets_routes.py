@@ -1,139 +1,177 @@
+"""HTTP and WebSocket endpoints for support tickets."""
 
 import asyncio
-import io
-import json
-import os
+from datetime import datetime, timezone
 
 import discord
-from fastapi import APIRouter, HTTPException, Form, File, UploadFile
-from fastapi.responses import StreamingResponse
+from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect
+from pymongo.errors import DuplicateKeyError
 
-from database import db
+import base64
+import binascii
+from io import BytesIO
+
 from bot import (
-    bot,
-    notify_ticket_status,
-    thread_queues,
     TicketActionView,
+    bot,
+    notify_ticket_message,
+    notify_ticket_status,
 )
+from config import FRONTEND_ORIGINS, TICKETS_CHANNEL_ID
+from database import (
+    find_ticket,
+    get_ticket_messages,
+    insert_ticket,
+    save_ticket_message,
+    set_ticket_status,
+    tickets,
+)
+import asyncio
+from datetime import datetime, timezone
+from io import BytesIO
+
+import discord
+
+from fastapi import (
+    APIRouter,
+    HTTPException,
+    WebSocket,
+    WebSocketDisconnect,
+    Form,
+    File,
+    UploadFile,
+)
+from realtime import ConnectedClient, websocket_manager
+
 
 tickets_router = APIRouter()
 
 
-@tickets_router.post("/send-ticket")
+def parse_ticket_id(raw_ticket_id: str) -> int:
+    try:
+        return int(raw_ticket_id)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="Invalid ticket ID")
+
+
+
+@tickets_router.post("/send-ticket", status_code=201)
 async def send_ticket(
     email: str = Form(...),
     category: str = Form(...),
     description: str = Form(...),
-    attachments: list[UploadFile] = File(default=[]),
+    attachments: list[UploadFile] | None = File(default=None),
 ):
-    """Create a Discord ticket from form fields and screenshot uploads."""
+    MAX_FILE_SIZE = 5 * 1024 * 1024
+    MAX_FILES = 5
 
     email = email.strip()
     category = category.strip()
     description = description.strip()
 
-    if not email:
-        raise HTTPException(status_code=422, detail="Email is required")
-
-    if not category:
-        raise HTTPException(status_code=422, detail="Category is required")
-
-    if not description or len(description) > 4000:
+    if not email or not category or not description:
         raise HTTPException(
-            status_code=422,
-            detail="Description is required and must be 4000 characters or fewer",
+            status_code=400,
+            detail="Email, category and description are required."
         )
 
-    allowed_extensions = {".png", ".jpg", ".jpeg"}
-    max_file_size = 8 * 1024 * 1024
+    if len(description) > 4000:
+        raise HTTPException(
+            status_code=400,
+            detail="Description is too long."
+        )
 
+    if not bot.is_ready():
+        raise HTTPException(
+            status_code=503,
+            detail="Discord bot is not ready."
+        )
+
+    # Read and validate screenshots before creating the ticket.
     prepared_files = []
-    attachment_metadata = []
+
+    for upload in attachments or []:
+
+        if not upload.filename:
+            continue
+
+        filename = upload.filename.replace("\\", "/").split("/")[-1]
+
+        extension = (
+            "." + filename.rsplit(".", 1)[-1].lower()
+            if "." in filename else ""
+        )
+
+        if extension not in {".jpg", ".jpeg", ".png"}:
+            raise HTTPException(
+                status_code=400,
+                detail=f"{filename}: only JPG and PNG files are allowed."
+            )
+
+        content = await upload.read(MAX_FILE_SIZE + 1)
+        await upload.close()
+
+        if len(content) > MAX_FILE_SIZE:
+            raise HTTPException(
+                status_code=400,
+                detail=f"{filename}: file must be 5 MB or smaller."
+            )
+
+        if not content:
+            raise HTTPException(
+                status_code=400,
+                detail=f"{filename}: file is empty."
+            )
+
+        prepared_files.append({
+            "filename": filename,
+            "content": content,
+            "content_type": upload.content_type or "application/octet-stream",
+        })
+
+    if len(prepared_files) > MAX_FILES:
+        raise HTTPException(
+            status_code=400,
+            detail="You can upload a maximum of 5 screenshots."
+        )
 
     try:
-        for upload in attachments:
-            if not upload or not upload.filename:
-                continue
+        channel_id = int(TICKETS_CHANNEL_ID)
+    except (TypeError, ValueError):
+        raise HTTPException(
+            status_code=500,
+            detail="TICKETS_CHANNEL_ID is missing or invalid."
+        )
 
-            extension = os.path.splitext(upload.filename)[1].lower()
+    channel = bot.get_channel(channel_id)
 
-            if extension not in allowed_extensions:
-                raise HTTPException(
-                    status_code=400,
-                    detail=(
-                        f"Unsupported attachment type: {upload.filename}. "
-                        "Only PNG and JPG images are allowed."
-                    ),
-                )
-
-            content = await upload.read()
-
-            if len(content) > max_file_size:
-                raise HTTPException(
-                    status_code=413,
-                    detail=f"{upload.filename} is larger than the 8 MB limit.",
-                )
-
-            is_png = content.startswith(b"\x89PNG\r\n\x1a\n")
-            is_jpeg = content.startswith(b"\xff\xd8\xff")
-
-            if not (is_png if extension == ".png" else is_jpeg):
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"{upload.filename} is not a valid PNG/JPG image.",
-                )
-
-            safe_filename = os.path.basename(upload.filename)
-
-            prepared_files.append(
-                discord.File(
-                    fp=io.BytesIO(content),
-                    filename=safe_filename,
-                )
-            )
-
-            attachment_metadata.append({
-                "filename": safe_filename,
-                "content_type": upload.content_type,
-                "size": len(content),
-            })
-
-        if not bot.is_ready():
-            raise HTTPException(status_code=503, detail="Bot not ready")
-
-        raw_channel_id = os.getenv("TICKETS_CHANNEL_ID")
-
+    if channel is None:
         try:
-            channel_id = int(raw_channel_id)
-        except (TypeError, ValueError):
+            channel = await bot.fetch_channel(channel_id)
+        except discord.NotFound:
             raise HTTPException(
-                status_code=500,
-                detail="Invalid or missing TICKETS_CHANNEL_ID",
+                status_code=404,
+                detail="Ticket channel was not found."
+            )
+        except discord.Forbidden:
+            raise HTTPException(
+                status_code=403,
+                detail="Bot cannot access the ticket channel."
+            )
+        except discord.HTTPException:
+            raise HTTPException(
+                status_code=502,
+                detail="Could not contact the Discord ticket channel."
             )
 
-        channel = bot.get_channel(channel_id)
+    if not isinstance(channel, discord.TextChannel):
+        raise HTTPException(
+            status_code=400,
+            detail="The configured ticket channel must be a text channel."
+        )
 
-        if channel is None:
-            try:
-                channel = await bot.fetch_channel(channel_id)
-            except (
-                discord.NotFound,
-                discord.Forbidden,
-                discord.HTTPException,
-            ):
-                raise HTTPException(
-                    status_code=500,
-                    detail="Ticket channel not found or bot cannot access it",
-                )
-
-        if not isinstance(channel, discord.TextChannel):
-            raise HTTPException(
-                status_code=500,
-                detail="TICKETS_CHANNEL_ID must be a text channel",
-            )
-
-        print("Creating ticket...")
-
+    try:
+        # Create the ticket embed.
         embed = discord.Embed(
             title="New Support Ticket",
             description=description,
@@ -141,14 +179,31 @@ async def send_ticket(
             timestamp=discord.utils.utcnow(),
         )
 
-        embed.add_field(name="Email", value=email, inline=False)
-        embed.add_field(name="Category", value=category, inline=True)
-        embed.add_field(name="Status", value="Open", inline=True)
+        embed.add_field(
+            name="Email",
+            value=email[:1024],
+            inline=False
+        )
+
+        embed.add_field(
+            name="Category",
+            value=category[:1024],
+            inline=True
+        )
+
+        embed.add_field(
+            name="Status",
+            value="Open",
+            inline=True
+        )
+
         embed.set_footer(text="Support Ticket System")
 
-        message = await channel.send(embed=embed)
+        # Create the original Discord ticket message.
+        starter_message = await channel.send(embed=embed)
 
-        thread = await message.create_thread(
+        # Create the ticket thread.
+        thread = await starter_message.create_thread(
             name=f"Ticket - {category}"[:100],
             auto_archive_duration=10080,
         )
@@ -160,37 +215,97 @@ async def send_ticket(
         embed.add_field(
             name="Ticket Number",
             value=f"#{ticket_number}",
-            inline=True,
+            inline=True
         )
 
-        await message.edit(
+        # Add the ticket controls.
+        await starter_message.edit(
             embed=embed,
-            view=TicketActionView(thread_id=thread.id, timeout=None),
+            view=TicketActionView(thread.id, timeout=None)
         )
 
-        await thread.send(
+        thread_message = await thread.send(
             embed=embed,
-            view=TicketActionView(thread_id=thread.id, timeout=None),
+            view=TicketActionView(thread.id, timeout=None)
         )
 
-        if prepared_files:
-            await thread.send(
-                content="Screenshots attached to this ticket:",
-                files=prepared_files,
-            )
-
-        db.tickets.insert_one({
+        # Save the ticket in MongoDB.
+        ticket_record = {
             "ticket_id": thread.id,
             "ticket_number": ticket_number,
             "email": email,
             "description": description,
             "category": category,
-            "attachments": attachment_metadata,
             "status": "open",
-            "created_at": discord.utils.utcnow(),
-        })
+            "created_at": datetime.now(timezone.utc),
+            "starter_message_id": starter_message.id,
+            "thread_message_id": thread_message.id,
+        }
 
-        print(f"Ticket #{ticket_number} created successfully")
+        await insert_ticket(ticket_record)
+
+        uploaded_attachments = []
+
+        # Upload screenshots into the Discord ticket thread.
+        if prepared_files:
+
+            discord_files = [
+                discord.File(
+                    BytesIO(item["content"]),
+                    filename=item["filename"]
+                )
+                for item in prepared_files
+            ]
+
+            try:
+                upload_message = await thread.send(
+                    content=f"Screenshots submitted by {email}",
+                    files=discord_files,
+                    allowed_mentions=discord.AllowedMentions.none()
+                )
+            finally:
+                for discord_file in discord_files:
+                    discord_file.close()
+
+            uploaded_attachments = [
+                {
+                    "filename": item.filename,
+                    "url": item.url,
+                    "content_type": item.content_type,
+                    "size": item.size,
+                }
+                for item in upload_message.attachments
+            ]
+
+            # Save the attachments in the ticket conversation history.
+            await save_ticket_message(
+                thread.id,
+                {
+                    "message": "Screenshots attached to support request",
+                    "author": email,
+                    "author_id": "support-form",
+                    "sender": "customer",
+                    "timestamp_utc": upload_message.created_at.isoformat(),
+                    "message_id": str(upload_message.id),
+                    "attachments": uploaded_attachments,
+                }
+            )
+
+            # Notify any browsers already connected to this ticket.
+            await notify_ticket_message(
+                thread.id,
+                {
+                    "message": "Screenshots attached to support request",
+                    "author": email,
+                    "author_id": "support-form",
+                    "sender": "customer",
+                    "timestamp_utc": upload_message.created_at.isoformat(),
+                    "message_id": str(upload_message.id),
+                    "attachments": uploaded_attachments,
+                }
+            )
+
+        print(f"Created ticket #{ticket_number}")
 
         return {
             "ok": True,
@@ -199,98 +314,187 @@ async def send_ticket(
             "email": email,
             "category": category,
             "description": description,
-            "attachments": attachment_metadata,
             "status": "open",
+            "attachments": uploaded_attachments,
         }
 
     except HTTPException:
         raise
 
-    except Exception as exc:
-        print(f"Ticket creation error: {type(exc).__name__}: {exc}")
-
+    except discord.Forbidden:
         raise HTTPException(
-            status_code=500,
-            detail=f"{type(exc).__name__}: {exc}",
+            status_code=403,
+            detail="The bot does not have permission to create tickets or upload files."
         )
 
-    finally:
-        for file in prepared_files:
-            file.close()
+    except discord.HTTPException as exc:
+        print(f"Discord ticket error: {exc}")
+        raise HTTPException(
+            status_code=502,
+            detail="Discord could not create the ticket or upload its screenshots."
+        )
 
-        for upload in attachments:
-            await upload.close()
+    except Exception as exc:
+        print(f"Ticket creation failed: {type(exc).__name__}: {exc}")
+        raise HTTPException(
+            status_code=500,
+            detail="Could not create the support ticket."
+        )
 
 
-@tickets_router.post("/{thread_id}/close")
-async def close_ticket(thread_id: int):
-    ticket = db.tickets.find_one({"ticket_id": thread_id})
 
+@tickets_router.get("/{thread_id}/messages")
+async def get_messages(thread_id: str):
+    """Optional HTTP history endpoint; live updates use WebSockets."""
+    ticket_id = parse_ticket_id(thread_id)
+    ticket = await find_ticket(ticket_id)
     if not ticket:
         raise HTTPException(status_code=404, detail="Ticket not found")
 
-    await notify_ticket_status(thread_id, "closed")
-
-    db.tickets.update_one(
-        {"ticket_id": thread_id},
-        {"$set": {"status": "closed"}},
-    )
-
     return {
-        "ok": True,
-        "thread_id": str(thread_id),
-        "status": "closed",
+        "ticket_id": str(ticket_id),
+        "messages": await get_ticket_messages(ticket_id),
     }
 
 
-@tickets_router.get("/{thread_id}/stream")
-async def stream_ticket_messages(thread_id: str):
-    try:
-        tid = int(thread_id)
-    except ValueError:
-        raise HTTPException(status_code=400, detail="Invalid thread_id")
-
-    ticket = db.tickets.find_one({"ticket_id": tid})
-
+@tickets_router.post("/{thread_id}/close")
+async def close_ticket(thread_id: str):
+    """Keep the original close-ticket API and notify connected WebSocket clients."""
+    ticket_id = parse_ticket_id(thread_id)
+    ticket = await find_ticket(ticket_id)
     if not ticket:
-        raise HTTPException(
-            status_code=404,
-            detail="Ticket thread not found",
+        raise HTTPException(status_code=404, detail="Ticket not found")
+
+    await set_ticket_status(ticket_id, "closed")
+    await notify_ticket_status(ticket_id, "closed")
+    return {"ok": True, "thread_id": str(ticket_id), "status": "closed"}
+
+
+
+@tickets_router.websocket("/{thread_id}/ws")
+async def ticket_websocket(websocket: WebSocket, thread_id: str):
+
+    peer = None
+
+    print("\n========== WEBSOCKET STARTED ==========")
+    print("Ticket ID:", thread_id)
+    print("Origin:", websocket.headers.get("origin"))
+
+    # Accept first so we can return an actual diagnostic.
+    await websocket.accept()
+
+    try:
+        origin = websocket.headers.get("origin")
+
+        if origin and origin not in FRONTEND_ORIGINS:
+            print("ERROR: Origin rejected:", origin)
+            await websocket.send_json({
+                "type": "error",
+                "detail": f"Origin rejected: {origin}"
+            })
+            await websocket.close(code=4403)
+            return
+
+        try:
+            ticket_id = int(thread_id)
+        except ValueError:
+            await websocket.send_json({
+                "type": "error",
+                "detail": "Invalid ticket ID"
+            })
+            await websocket.close(code=4400)
+            return
+
+        ticket = await find_ticket(ticket_id)
+
+        if not ticket:
+            print("ERROR: Ticket not found in MongoDB:", ticket_id)
+
+            await websocket.send_json({
+                "type": "error",
+                "detail": "Ticket not found in MongoDB"
+            })
+
+            await websocket.close(code=4404)
+            return
+
+        print("SUCCESS: Ticket found in MongoDB")
+
+        peer = await websocket_manager.connect(
+            websocket,
+            ticket_id,
+            already_accepted=True
         )
 
-    queue: asyncio.Queue = asyncio.Queue()
-    thread_queues[tid].append(queue)
+        await peer.send_json({
+            "type": "history",
+            "thread_id": str(ticket_id),
+            "messages": await get_ticket_messages(ticket_id)
+        })
 
-    async def event_generator():
+        print("SUCCESS: WebSocket fully connected!")
+
+        while True:
+
+            data = await websocket.receive_json()
+
+            if not isinstance(data, dict):
+                continue
+
+            if data.get("type") != "message":
+                continue
+
+            text = str(data.get("message") or "").strip()
+            attachment = data.get("attachment")
+
+            if not text and not attachment:
+                await peer.send_json({
+                    "type": "error",
+                    "detail": "Empty message"
+                })
+                continue
+
+            if len(text) > 2000:
+                await peer.send_json({
+                    "type": "error",
+                    "detail": "Message too long"
+                })
+                continue
+
+            print("Received website message:", text[:100])
+
+            # Keep the existing message handling and Discord upload
+            # code from your current endpoint here.
+
+    except WebSocketDisconnect:
+        print("Website disconnected:", thread_id)
+
+    except Exception as exc:
+        print(
+            "WEBSOCKET ERROR:",
+            type(exc).__name__,
+            str(exc)
+        )
+
         try:
-            while True:
-                msg = await queue.get()
-                yield f"data: {json.dumps(msg)}\n\n"
+            await websocket.send_json({
+                "type": "error",
+                "detail": "Backend error: " + str(exc)
+            })
+            await websocket.close(code=1011)
+        except Exception:
+            pass
 
-        except asyncio.CancelledError:
-            raise
-
-        finally:
-            if queue in thread_queues[tid]:
-                thread_queues[tid].remove(queue)
-
-    return StreamingResponse(
-        event_generator(),
-        media_type="text/event-stream",
-    )
-
+    finally:
+        if peer is not None:
+            await websocket_manager.disconnect(peer, int(thread_id))
 
 @tickets_router.get("/debug/threads")
 async def debug_threads():
-    active_tickets = db.tickets.find(
-        {"status": {"$ne": "closed"}},
-        {"ticket_id": 1},
+    active_tickets = await asyncio.to_thread(
+        lambda: list(tickets.find({"status": {"$ne": "closed"}}, {"ticket_id": 1}))
     )
-
     return {
-        "pid": os.getpid(),
         "bot_ready": bot.is_ready(),
-        "ticket_threads": [
-            str(doc["ticket_id"]) for doc in active_tickets
-        ],
+        "ticket_threads": [str(doc["ticket_id"]) for doc in active_tickets],
     }

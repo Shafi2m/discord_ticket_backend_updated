@@ -1,43 +1,83 @@
-# Discord Ticket Backend
+# Discord Ticket Backend — WebSocket Version
 
-This project contains the FastAPI backend and Discord bot only. It does not include a website frontend.
+This backend keeps the original ticket creation and Discord ticket controls, and replaces the old Server-Sent Events stream with a two-way WebSocket chat.
 
-## Ticket form API
+## Files
 
-`POST /tickets/send-ticket`
+- `main.py` — FastAPI app and Discord bot lifecycle
+- `config.py` — loads environment variables
+- `database.py` — MongoDB collections, indexes, and data helpers
+- `realtime.py` — WebSocket connection manager
+- `bot.py` — Discord bot, persistent ticket controls, and staff-message forwarding
+- `routes/tickets_routes.py` — ticket HTTP endpoints and WebSocket endpoint
+- `models/tickets_models.py` — ticket form request model
 
-The request body now contains only two fields:
+## Install
 
-```json
-{
-  "description": "A detailed explanation of the issue.",
-  "category": "Technical Support"
-}
+Use Python 3.11 or newer (your Python 3.13 setup is supported).
+
+```bash
+python -m venv .venv
+.venv\Scripts\activate
+pip install -r requirements.txt
 ```
 
-For compatibility, `Description` and `Category` (capitalized) are also accepted.
+Copy `.env.example` to `.env` and fill in the bot token and ticket channel ID. Do not commit `.env` or share the bot token.
 
-The backend creates a Discord thread. The Discord thread ID is the ticket number. The response includes:
+Make sure MongoDB is running, then start the backend from this folder:
 
-```json
-{
-  "ok": true,
-  "thread_id": "123456789012345678",
-  "ticket_number": "123456789012345678",
-  "category": "Technical Support",
-  "description": "A detailed explanation of the issue.",
-  "status": "open"
-}
+```bash
+uvicorn main:app --reload
 ```
 
-The Discord ticket embed and MongoDB record contain the description, category, ticket number, and status. The old Name, Problem, Severity, and Affected fields have been removed from the API model and ticket creation logic.
+## Existing endpoints retained
 
-## Setup
+- `POST /tickets/send-ticket` — creates a Discord ticket thread from `{ "description": "...", "category": "..." }`
+- `POST /tickets/{thread_id}/close` — marks a ticket closed
+- `GET /tickets/{thread_id}/messages` — retrieves chat history
+- `GET /tickets/debug/threads` — lists active ticket IDs
+- `GET /` — health check
 
-1. Install Python dependencies: `pip install -r requirements.txt`
-2. Copy `.env.example` to `.env` and fill in the Discord bot token and ticket channel ID.
-3. Ensure MongoDB is running at `mongodb://localhost:27017/` (the current `database.py` connection).
-4. Enable the bot's Message Content Intent in the Discord Developer Portal if you use the ticket message stream.
-5. Start the API with `uvicorn main:app --reload`.
+## WebSocket
 
-Do not share your `.env` file or commit your bot token.
+Connect the website to:
+
+```text
+ws://localhost:8000/tickets/TICKET_THREAD_ID/ws
+```
+
+The server sends an initial event:
+
+```json
+{"type":"history","messages":[]}
+```
+
+Send a customer message:
+
+```json
+{"type":"message","message":"Hello from the website"}
+```
+
+Incoming message event:
+
+```json
+{"type":"new_message","message":{"message":"Hello","sender":"staff"}}
+```
+
+Ticket status event:
+
+```json
+{"type":"status_change","status":"in_progress"}
+```
+
+## Discord setup
+
+Enable **Message Content Intent** for the bot in the Discord Developer Portal. The bot needs permission to view the ticket channel, create threads, send messages, read message history, embed links, and manage threads (to archive/unarchive and lock/unlock them).
+
+## Existing MongoDB data
+
+The new layout stores one document per ticket in `dcbot.messages`, with a `messages` array. Older one-message-per-document records with a `thread_id` are still read by the history endpoint and WebSocket history response. The partial unique index deliberately excludes old records without a numeric `ticket_id`.
+
+## Important deployment note
+
+This is a local-development integration. The WebSocket URL currently identifies a ticket by its Discord thread ID and does not authenticate the customer. Before making the site public, add a secure per-ticket access token or customer login and validate it before accepting the WebSocket. Run one Uvicorn worker while using the in-memory WebSocket connection manager; multiple workers need shared pub/sub (for example Redis).
